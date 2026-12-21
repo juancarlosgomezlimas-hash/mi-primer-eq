@@ -8,49 +8,65 @@ class MiPrimerEQAudioProcessorEditor : public juce::AudioProcessorEditor,
 public:
     explicit MiPrimerEQAudioProcessorEditor(MiPrimerEQAudioProcessor&);
     ~MiPrimerEQAudioProcessorEditor() override;
+
     void paint(juce::Graphics&) override;
     void resized() override;
 
 private:
-    void timerCallback() override;
+    using APVTS = juce::AudioProcessorValueTreeState;
 
-    struct Spectrum : public juce::Component
+    class EQLookAndFeel : public juce::LookAndFeel_V4
     {
-        explicit Spectrum(MiPrimerEQAudioProcessor& p) : proc(p) {}
-        void paint(juce::Graphics&) override;
-        void update();
-        MiPrimerEQAudioProcessor& proc;
-        juce::dsp::FFT fft { MiPrimerEQAudioProcessor::fftOrder };
-        juce::dsp::WindowingFunction<float> window {
-            (size_t)MiPrimerEQAudioProcessor::fftSize,
-            juce::dsp::WindowingFunction<float>::hann };
-        std::array<float, 256> smooth {};
-    };
-
-    struct FaderLook : public juce::LookAndFeel_V4
-    {
+    public:
+        EQLookAndFeel();
         void drawLinearSlider(juce::Graphics&, int, int, int, int,
                               float, float, float,
                               juce::Slider::SliderStyle, juce::Slider&) override;
-        void drawRotarySlider(juce::Graphics&, int, int, int, int,
-                              float, float, float, juce::Slider&) override;
+        void drawRotarySlider(juce::Graphics&, int, int, int, int, float,
+                              float, float, juce::Slider&) override;
+        void drawButtonBackground(juce::Graphics&, juce::Button&,
+                                 const juce::Colour&, bool, bool) override;
     };
 
-    MiPrimerEQAudioProcessor& proc;
-    FaderLook look;
-    Spectrum spectrum;
+    MiPrimerEQAudioProcessor& audioProcessor;
+    EQLookAndFeel lookAndFeel;
 
-    std::array<juce::Slider, 9> bands;
-    std::array<juce::Label, 9> freqLabels;
-    std::array<juce::Label, 9> gainLabels;
-    std::array<std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>, 9> bandAtt;
+    std::array<juce::Slider, MiPrimerEQAudioProcessor::numBands> bandSliders;
+    std::array<std::unique_ptr<APVTS::SliderAttachment>,
+               MiPrimerEQAudioProcessor::numBands> bandAttachments;
+    std::array<juce::Label, MiPrimerEQAudioProcessor::numBands> bandLabels;
+    std::array<juce::Label, MiPrimerEQAudioProcessor::numBands> bandValues;
 
-    juce::Slider levelKnob, outKnob;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> levelAtt, outAtt;
-    juce::TextButton monoBtn { "Mono" }, undoBtn { "Undo" },
-                     abBtn { "A/B" }, bypassBtn { "BYPASS" };
-    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> monoAtt, bypassAtt;
-    float meterDb = -60.0f;
+    juce::Slider levelSlider, outputSlider;
+    juce::Label levelLabel, outputLabel, levelValue, outputValue;
+    std::unique_ptr<APVTS::SliderAttachment> levelAttachment, outputAttachment;
+
+    juce::ToggleButton monoButton, bypassButton;
+    juce::TextButton undoButton { "↶ Undo" };
+    juce::TextButton buttonA { "A" }, buttonB { "B" };
+    std::unique_ptr<APVTS::ButtonAttachment> monoAttachment, bypassAttachment;
+
+    juce::Rectangle<int> graphArea;
+    std::array<float, MiPrimerEQAudioProcessor::fftSize> fftData {};
+    std::array<float, MiPrimerEQAudioProcessor::fftSize * 2> fftWork {};
+    juce::dsp::FFT fft { 11 };
+    juce::dsp::WindowingFunction<float> window {
+        MiPrimerEQAudioProcessor::fftSize,
+        juce::dsp::WindowingFunction<float>::hann
+    };
+
+    std::vector<float> history;
+    juce::ValueTree stateA, stateB, lastObservedState;
+    std::vector<juce::ValueTree> undoHistory;
+    bool showingB = false;
+    float meterHold = 0.0f;
+    float smoothedSpectrum[MiPrimerEQAudioProcessor::fftSize / 2] {};
+
+    void timerCallback() override;
+    void drawGraph(juce::Graphics&);
+    void drawOutputMeter(juce::Graphics&, juce::Rectangle<float>);
+    void updateHistory();
+    void restoreState(const juce::ValueTree&);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MiPrimerEQAudioProcessorEditor)
 };

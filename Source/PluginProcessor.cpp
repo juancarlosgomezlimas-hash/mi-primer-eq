@@ -5,140 +5,210 @@ MiPrimerEQAudioProcessor::MiPrimerEQAudioProcessor()
     : AudioProcessor(BusesProperties()
         .withInput("Input", juce::AudioChannelSet::stereo(), true)
         .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
-      apvts(*this, nullptr, "Parameters", createLayout())
+      parameters(*this, nullptr, "PARAMETERS", createParameterLayout())
 {
+    for (int i = 0; i < numBands; ++i)
+        bandParams[(size_t)i] = parameters.getRawParameterValue("BAND" + juce::String(i + 1));
+
+    levelParam = parameters.getRawParameterValue("LEVEL");
+    outputParam = parameters.getRawParameterValue("OUTPUT");
+    monoParam = parameters.getRawParameterValue("MONO");
+    bypassParam = parameters.getRawParameterValue("BYPASS");
     lastGains.fill(999.0f);
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout
-MiPrimerEQAudioProcessor::createLayout()
+MiPrimerEQAudioProcessor::createParameterLayout()
 {
-    std::vector<std::unique_ptr<juce::RangedAudioParameter>> p;
-    for (int i = 0; i < 9; ++i)
-        p.push_back(std::make_unique<juce::AudioParameterFloat>(
-            juce::ParameterID{"band" + juce::String(i), 1},
-            "Band " + juce::String(i),
-            juce::NormalisableRange<float>(-12.0f, 12.0f, 0.1f), 0.0f));
-    p.push_back(std::make_unique<juce::AudioParameterFloat>(
-        juce::ParameterID{"level", 1}, "Level",
-        juce::NormalisableRange<float>(-12.0f, 12.0f, 0.1f), 0.0f));
-    p.push_back(std::make_unique<juce::AudioParameterFloat>(
-        juce::ParameterID{"out", 1}, "Out",
-        juce::NormalisableRange<float>(-24.0f, 12.0f, 0.1f), 0.0f));
-    p.push_back(std::make_unique<juce::AudioParameterBool>(
-        juce::ParameterID{"mono", 1}, "Mono", false));
-    p.push_back(std::make_unique<juce::AudioParameterBool>(
-        juce::ParameterID{"bypass", 1}, "Bypass", false));
-    return { p.begin(), p.end() };
+    juce::AudioProcessorValueTreeState::ParameterLayout layout;
+
+    for (int i = 0; i < numBands; ++i)
+    {
+        const auto id = "BAND" + juce::String(i + 1);
+        layout.add(std::make_unique<juce::AudioParameterFloat>(
+            juce::ParameterID { id, 1 },
+            "Band " + juce::String(i + 1),
+            juce::NormalisableRange<float>(-15.0f, 15.0f, 0.1f),
+            0.0f,
+            juce::AudioParameterFloatAttributes().withLabel("dB")));
+    }
+
+    layout.add(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { "LEVEL", 1 }, "Level",
+        juce::NormalisableRange<float>(-18.0f, 18.0f, 0.1f), 0.0f,
+        juce::AudioParameterFloatAttributes().withLabel("dB")));
+
+    layout.add(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { "OUTPUT", 1 }, "Out",
+        juce::NormalisableRange<float>(-24.0f, 12.0f, 0.1f), 0.0f,
+        juce::AudioParameterFloatAttributes().withLabel("dB")));
+
+    layout.add(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID { "MONO", 1 }, "Mono", false));
+
+    layout.add(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID { "BYPASS", 1 }, "Bypass", false));
+
+    return layout;
 }
 
-bool MiPrimerEQAudioProcessor::isBusesLayoutSupported(const BusesLayout& l) const
+bool MiPrimerEQAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts)
 {
-    return l.getMainOutputChannelSet() == juce::AudioChannelSet::mono()
-        || l.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
+    const auto in = layouts.getMainInputChannelSet();
+    const auto out = layouts.getMainOutputChannelSet();
+    return in == out && (in == juce::AudioChannelSet::mono()
+                      || in == juce::AudioChannelSet::stereo());
 }
 
-void MiPrimerEQAudioProcessor::prepareToPlay(double sr, int)
+void MiPrimerEQAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
-    sampleRate = sr;
-    juce::dsp::ProcessSpec spec{sr, 512, 2};
-    for (auto& ch : filters)
-        for (auto& f : ch) { f.prepare(spec); f.reset(); }
+    juce::ignoreUnused(samplesPerBlock);
+    currentSampleRate = sampleRate;
+
+    inputGain.reset(sampleRate, 0.025);
+    outputGain.reset(sampleRate, 0.025);
+    inputGain.setCurrentAndTargetValue(1.0f);
+    outputGain.setCurrentAndTargetValue(1.0f);
+
+    for (auto& channel : filters)
+        for (auto& filter : channel)
+            filter.reset();
+
     lastGains.fill(999.0f);
-    fifoIndex = 0;
+    updateFilters();
+    outputPeak.store(0.0f);
+    spectrumFifo.reset();
+}
+
+void MiPrimerEQAudioProcessor::releaseResources()
+{
 }
 
 void MiPrimerEQAudioProcessor::updateFilters()
 {
-    for (int i = 0; i < 9; ++i)
-    {
-        float g = apvts.getRawParameterValue("band" + juce::String(i))->load();
-        if (std::abs(g - lastGains[(size_t)i]) < 0.01f) continue;
-        lastGains[(size_t)i] = g;
-        auto c = juce::dsp::IIR::Coefficients<float>::makePeakFilter(
-            sampleRate, freqs[(size_t)i], 1.1f,
-            juce::Decibels::decibelsToGain(g));
-        for (auto& ch : filters)
-            *ch[(size_t)i].coefficients = *c;
-    }
-}
+    const auto nyquistLimit = static_cast<float>(currentSampleRate * 0.45);
 
-void MiPrimerEQAudioProcessor::pushSample(float s)
-{
-    if (fifoIndex == fftSize)
+    for (int band = 0; band < numBands; ++band)
     {
-        if (!fftReady.load())
-        {
-            std::copy(fifo, fifo + fftSize, fftData);
-            std::fill(fftData + fftSize, fftData + fftSize * 2, 0.0f);
-            fftReady.store(true);
-        }
-        fifoIndex = 0;
+        const float gain = bandParams[(size_t)band]->load(std::memory_order_relaxed);
+        if (std::abs(gain - lastGains[(size_t)band]) < 0.0001f)
+            continue;
+
+        const float frequency = juce::jlimit(20.0f, nyquistLimit, bandFrequencies[(size_t)band]);
+        auto coeff = juce::dsp::IIR::Coefficients<float>::makePeakFilter(
+            currentSampleRate, frequency, 1.0,
+            juce::Decibels::decibelsToGain(gain));
+
+        for (int channel = 0; channel < 2; ++channel)
+            filters[(size_t)channel][(size_t)band].coefficients = coeff;
+
+        lastGains[(size_t)band] = gain;
     }
-    fifo[fifoIndex++] = s;
 }
 
 void MiPrimerEQAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
-                                             juce::MidiBuffer&)
+                                             juce::MidiBuffer& midiMessages)
 {
+    juce::ignoreUnused(midiMessages);
     juce::ScopedNoDenormals noDenormals;
-    const int n = buffer.getNumSamples();
-    const int chans = juce::jmin(2, buffer.getNumChannels());
-    const bool bypass = apvts.getRawParameterValue("bypass")->load() > 0.5f;
 
-    if (!bypass)
-    {
-        updateFilters();
-        float level = juce::Decibels::decibelsToGain(
-            apvts.getRawParameterValue("level")->load());
-        for (int ch = 0; ch < chans; ++ch)
-        {
-            auto* d = buffer.getWritePointer(ch);
-            for (int i = 0; i < n; ++i)
-            {
-                float s = d[i] * level;
-                for (int b = 0; b < 9; ++b)
-                    s = filters[(size_t)ch][(size_t)b].processSample(s);
-                d[i] = s;
-            }
-        }
-        if (apvts.getRawParameterValue("mono")->load() > 0.5f && chans == 2)
-        {
-            auto* l = buffer.getWritePointer(0);
-            auto* r = buffer.getWritePointer(1);
-            for (int i = 0; i < n; ++i) { float m = (l[i] + r[i]) * 0.5f; l[i] = r[i] = m; }
-        }
-        buffer.applyGain(juce::Decibels::decibelsToGain(
-            apvts.getRawParameterValue("out")->load()));
-    }
+    const int channels = buffer.getNumChannels();
+    const int samples = buffer.getNumSamples();
+
+    updateFilters();
+
+    inputGain.setTargetValue(juce::Decibels::decibelsToGain(
+        levelParam->load(std::memory_order_relaxed)));
+    outputGain.setTargetValue(juce::Decibels::decibelsToGain(
+        outputParam->load(std::memory_order_relaxed)));
+
+    const bool mono = monoParam->load(std::memory_order_relaxed) > 0.5f;
+    const bool bypass = bypassParam->load(std::memory_order_relaxed) > 0.5f;
+
+    auto* left = buffer.getWritePointer(0);
+    auto* right = channels > 1 ? buffer.getWritePointer(1) : nullptr;
 
     float peak = 0.0f;
-    for (int i = 0; i < n; ++i)
+
+    // Reserve one contiguous FIFO write region for this block.
+    int start1 = 0, size1 = 0, start2 = 0, size2 = 0;
+    spectrumFifo.prepareToWrite(samples, start1, size1, start2, size2);
+
+    auto processSample = [&](float x, int channel)
     {
-        float s = buffer.getSample(0, i);
-        if (chans == 2) s = (s + buffer.getSample(1, i)) * 0.5f;
-        peak = juce::jmax(peak, std::abs(s));
-        pushSample(s);
+        if (!bypass)
+            for (int band = 0; band < numBands; ++band)
+                x = filters[(size_t)channel][(size_t)band].processSample(x);
+        return x;
+    };
+
+    for (int i = 0; i < samples; ++i)
+    {
+        const float in = inputGain.getNextValue();
+        float l = left[i] * in;
+        float r = right != nullptr ? right[i] * in : l;
+
+        l = processSample(l, 0);
+        if (right != nullptr)
+            r = processSample(r, 1);
+
+        if (mono)
+        {
+            const float m = 0.5f * (l + r);
+            l = m;
+            r = m;
+        }
+
+        const float out = outputGain.getNextValue();
+        l *= out;
+        r *= out;
+
+        left[i] = l;
+        if (right != nullptr)
+            right[i] = r;
+
+        peak = juce::jmax(peak, juce::jmax(std::abs(l), std::abs(r)));
+
+        const float spectrumSample = 0.5f * (l + r);
+        if (i < size1) spectrumBuffer[(size_t)(start1 + i)] = spectrumSample;
+        else if (i < size1 + size2) spectrumBuffer[(size_t)(start2 + i - size1)] = spectrumSample;
     }
-    float prev = outLevel.load();
-    outLevel.store(juce::jmax(peak, prev * 0.92f));
+
+    spectrumFifo.finishedWrite(size1 + size2);
+    outputPeak.store(peak, std::memory_order_relaxed);
+}
+
+int MiPrimerEQAudioProcessor::getSpectrumData(float* destination, int maximumSamples) noexcept
+{
+    int start1 = 0, size1 = 0, start2 = 0, size2 = 0;
+    spectrumFifo.prepareToRead(maximumSamples, start1, size1, start2, size2);
+
+    if (size1 > 0)
+        juce::FloatVectorOperations::copy(destination, spectrumBuffer.data() + start1, size1);
+    if (size2 > 0)
+        juce::FloatVectorOperations::copy(destination + size1, spectrumBuffer.data() + start2, size2);
+
+    spectrumFifo.finishedRead(size1 + size2);
+    return size1 + size2;
+}
+
+void MiPrimerEQAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
+{
+    auto state = parameters.copyState();
+    std::unique_ptr<juce::XmlElement> xml(state.createXml());
+    copyXmlToBinary(*xml, destData);
+}
+
+void MiPrimerEQAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
+{
+    std::unique_ptr<juce::XmlElement> xml(getXmlFromBinary(data, sizeInBytes));
+    if (xml != nullptr && xml->hasTagName(parameters.state.getType()))
+        parameters.replaceState(juce::ValueTree::fromXml(*xml));
 }
 
 juce::AudioProcessorEditor* MiPrimerEQAudioProcessor::createEditor()
 {
     return new MiPrimerEQAudioProcessorEditor(*this);
-}
-
-void MiPrimerEQAudioProcessor::getStateInformation(juce::MemoryBlock& dest)
-{
-    if (auto xml = apvts.copyState().createXml())
-        copyXmlToBinary(*xml, dest);
-}
-
-void MiPrimerEQAudioProcessor::setStateInformation(const void* data, int size)
-{
-    if (auto xml = getXmlFromBinary(data, size))
-        apvts.replaceState(juce::ValueTree::fromXml(*xml));
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
