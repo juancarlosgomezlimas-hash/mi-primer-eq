@@ -44,7 +44,7 @@ void MiPrimerEQAudioProcessorEditor::paint(juce::Graphics& g)
 {
     g.fillAll(juce::Colour(0xfff2ead8));
     g.setColour(juce::Colour(0xff222222));
-    g.setFont(juce::FontOptions(26.0f).withStyle("Bold"));
+   g.setFont(juce::Font(26.0f, juce::Font::bold));
     g.drawText("Graphic EQ", 30, 10, 300, 40,
                juce::Justification::centredLeft);
 
