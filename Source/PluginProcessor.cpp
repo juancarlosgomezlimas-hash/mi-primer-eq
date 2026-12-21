@@ -13,17 +13,14 @@ juce::AudioProcessorValueTreeState::ParameterLayout
 MiPrimerEQAudioProcessor::createLayout()
 {
     juce::AudioProcessorValueTreeState::ParameterLayout layout;
+    for (int i = 0; i < numBands; ++i)
+        layout.add(std::make_unique<juce::AudioParameterFloat>(
+            juce::ParameterID{"band" + juce::String(i), 1},
+            "Band " + juce::String(i + 1),
+            juce::NormalisableRange<float>(-12.0f, 12.0f, 0.1f), 0.0f));
+
     layout.add(std::make_unique<juce::AudioParameterFloat>(
-        juce::ParameterID{"low", 1}, "Graves",
-        juce::NormalisableRange<float>(-15.0f, 15.0f, 0.1f), 0.0f));
-    layout.add(std::make_unique<juce::AudioParameterFloat>(
-        juce::ParameterID{"mid", 1}, "Medios",
-        juce::NormalisableRange<float>(-15.0f, 15.0f, 0.1f), 0.0f));
-    layout.add(std::make_unique<juce::AudioParameterFloat>(
-        juce::ParameterID{"high", 1}, "Agudos",
-        juce::NormalisableRange<float>(-15.0f, 15.0f, 0.1f), 0.0f));
-    layout.add(std::make_unique<juce::AudioParameterFloat>(
-        juce::ParameterID{"output", 1}, "Volumen",
+        juce::ParameterID{"output", 1}, "Out",
         juce::NormalisableRange<float>(-12.0f, 12.0f, 0.1f), 0.0f));
     return layout;
 }
@@ -33,9 +30,7 @@ void MiPrimerEQAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBl
     currentSampleRate = sampleRate;
     juce::dsp::ProcessSpec spec{ sampleRate,
         static_cast<juce::uint32>(samplesPerBlock), 2 };
-    lowShelf.prepare(spec);
-    midPeak.prepare(spec);
-    highShelf.prepare(spec);
+    for (auto& f : filters) f.prepare(spec);
     updateFilters();
 }
 
@@ -47,19 +42,13 @@ bool MiPrimerEQAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts
 
 void MiPrimerEQAudioProcessor::updateFilters()
 {
-    auto lowGain = juce::Decibels::decibelsToGain(
-        apvts.getRawParameterValue("low")->load());
-    auto midGain = juce::Decibels::decibelsToGain(
-        apvts.getRawParameterValue("mid")->load());
-    auto highGain = juce::Decibels::decibelsToGain(
-        apvts.getRawParameterValue("high")->load());
-
-    *lowShelf.state = *Coeffs::makeLowShelf(
-        currentSampleRate, 200.0f, 0.707f, lowGain);
-    *midPeak.state = *Coeffs::makePeakFilter(
-        currentSampleRate, 1000.0f, 1.0f, midGain);
-    *highShelf.state = *Coeffs::makeHighShelf(
-        currentSampleRate, 4000.0f, 0.707f, highGain);
+    for (int i = 0; i < numBands; ++i)
+    {
+        auto gain = juce::Decibels::decibelsToGain(
+            apvts.getRawParameterValue("band" + juce::String(i))->load());
+        *filters[(size_t)i].state = *Coeffs::makePeakFilter(
+            currentSampleRate, frequencies[i], 1.4f, gain);
+    }
 }
 
 void MiPrimerEQAudioProcessor::processBlock(
@@ -70,9 +59,7 @@ void MiPrimerEQAudioProcessor::processBlock(
 
     juce::dsp::AudioBlock<float> block(buffer);
     juce::dsp::ProcessContextReplacing<float> context(block);
-    lowShelf.process(context);
-    midPeak.process(context);
-    highShelf.process(context);
+    for (auto& f : filters) f.process(context);
 
     auto outGain = juce::Decibels::decibelsToGain(
         apvts.getRawParameterValue("output")->load());
