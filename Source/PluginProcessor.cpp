@@ -52,7 +52,7 @@ MiPrimerEQAudioProcessor::createParameterLayout()
     return layout;
 }
 
-bool MiPrimerEQAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts)
+bool MiPrimerEQAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
 {
     const auto in = layouts.getMainInputChannelSet();
     const auto out = layouts.getMainOutputChannelSet();
